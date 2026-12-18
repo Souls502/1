@@ -1,0 +1,457 @@
+diff -ru a/app/common/util/MysqlConnectionEvictor.php b/app/common/util/MysqlConnectionEvictor.php
+--- a/app/common/util/MysqlConnectionEvictor.php	2026-12-18 14:30:56.000000000 +0800
++++ b/app/common/util/MysqlConnectionEvictor.php	2026-12-18 15:21:45.000000000 +0800
+@@ -4,104 +4,150 @@
+ 
+ namespace app\common\util;
+ 
++use Closure;
+ use Illuminate\Database\Connection;
+ use PDO;
+ use ReflectionClass;
++use ReflectionProperty;
++use RuntimeException;
+ use support\Log;
+ use Throwable;
+ use Webman\Database\DatabaseManager;
+ use Workerman\Coroutine\Pool;
+ 
+ /**
+- * 淘汰数据库连接，并以“物理 MySQL 会话是否真正消失”为唯一成功标准。
++ * 淘汰数据库连接，并以“被淘汰的物理会话确实消失 + 原关闭回调确实执行且未抛异常”为成功标准。
+  *
+- * 为什么不能只看 Pool::closeConnection()：
+- * - 该方法只保证连接对象离开 Pool 的 WeakMap，并调用 connectionCloser；
+- * - closer 内部（DatabaseManager::closeAndFreeConnection）的 disconnect() 才是断开 PDO 的步骤；
+- * - Pool::closeConnection() 会吞掉 closer 抛出的异常，所以“池计数减少”不能证明会话已断开。
++ * 背景：
++ * - Pool::closeConnection() 只保证连接对象离开 Pool 的 WeakMap，并调用 connectionCloser；
++ * - closer 内部（DatabaseManager::closeAndFreeConnection）的 disconnect() 才断开 PDO；
++ * - Pool::closeConnection() 用 try/catch 吞掉 closer 抛出的异常（Pool.php:281-290），
++ *   所以池计数减少与“连接关闭成功”无因果关系。
+  *
+- * 因此本类自行执行 disconnect（不依赖 closer 的副作用），再通过独立 PDO 连接查询
+- * information_schema.processlist 中该 CONNECTION_ID 是否消失来确认；确认不了就返回 false，
+- * 不报告淘汰成功。
++ * 本实现：
++ * 1. 直接读取连接实际使用的 PDO（写 PDO 与读 PDO 分别取），用其真实 CONNECTION_ID 作为验证目标；
++ * 2. 主动 disconnect（同时清理 pdo/readPdo），不依赖 closer 副作用；
++ * 3. 移出 Pool 时临时包装 connectionDestroyHandler，记录“原回调是否实际执行/是否抛异常”，
++ *    并在同一临界区恢复原回调；无法读取、包装、执行、恢复均视为“无法确认”，不报告成功；
++ * 4. 用独立 PDO 查询 information_schema.processlist，确认每个目标会话消失；
++ * 5. 只有“全部会话确认消失 + 原回调实际执行且未抛异常 + 恢复成功”才返回 true。
+  */
+ final class MysqlConnectionEvictor
+ {
++    /** 测试注入：模拟恢复原回调失败（仅测试进程设置，生产不设置）。 */
++    public static bool $simulateRestoreFailure = false;
++
+     /** 会话消失等待轮询次数（每次 100ms）。 */
+     private const VERIFY_ATTEMPTS = 8;
+ 
++    /** 正在执行“替换/恢复关闭回调”的临界区标记（单线程协程下防止嵌套覆盖）。 */
++    private static bool $swappingHandler = false;
++
+     /**
+      * 淘汰连接并确认物理会话已终止。
+      *
+      * @param Connection $connection 待淘汰连接
+-     * @return bool true=已确认物理会话消失；false=无法确认（会话仍存活或验证失败）
++     * @return bool true=已确认会话消失且原关闭回调执行成功；false=任一项无法确认
+      */
+     public static function evict(Connection $connection): bool
+     {
+-        $sessionId = self::currentSessionId($connection);
+-        if ($sessionId <= 0) {
+-            // 无法得知要验证哪个会话，就无法证明断开会话；仍尽力断开并移出池，但不报告成功。
+-            self::safeDisconnect($connection, '无法获取 CONNECTION_ID，仍尝试断开');
++        $targets = self::sessionTargets($connection);
++        if ($targets === []) {
++            self::safeDisconnect($connection, '无法读取任何 PDO 会话，仍尝试断开');
+             self::removeFromPool($connection);
+-            Log::error('[MysqlNamedLock] 无法获取连接会话 ID，不能确认物理会话已断开');
++            Log::critical('[MysqlNamedLock] 无法获取任何真实 PDO 会话 ID，不能确认物理会话已断开');
+             return false;
+         }
+ 
+-        // 第一步：主动断开物理会话，不依赖 Pool closer 是否执行成功。
+-        self::safeDisconnect($connection, '主动断开会话 ' . $sessionId);
++        $ids = array_map(static fn(array $t): int => $t['id'], $targets);
++        self::safeDisconnect($connection, '主动断开会话 ' . implode(',', $ids));
+ 
+-        // 第二步：把连接对象移出连接池，并捕获 Pool 关闭回调是否抛异常（Pool 自身会吞掉该异常）。
+-        [$poolRemoved, $closerError] = self::removeFromPool($connection);
++        [$poolRemoved, $closerStatus, $closerError] = self::removeFromPool($connection);
+ 
+-        // 第三步：用独立连接查询 processlist，确认该会话确实消失。
+-        $gone = self::waitSessionGone($connection, $sessionId);
++        $gone = self::waitSessionsGone($targets);
+         if (!$gone) {
+-            // 第四步：再补一次 disconnect（应对首次 disconnect 异常/未生效），然后重新确认。
+-            self::safeDisconnect($connection, '重试断开会话 ' . $sessionId);
+-            $gone = self::waitSessionGone($connection, $sessionId);
++            self::safeDisconnect($connection, '重试断开会话 ' . implode(',', $ids));
++            $gone = self::waitSessionsGone($targets);
+         }
+ 
+-        if ($gone && $closerError === null) {
+-            Log::warning(sprintf('[MysqlNamedLock] 物理会话已确认终止 session=%d pool_removed=%s', $sessionId, $poolRemoved ? 'yes' : 'no'));
+-            return true;
+-        }
+-        if ($gone && $closerError !== null) {
+-            // 会话虽已消失，但关闭回调失败：按审计要求不得报告淘汰成功。
+-            Log::critical(sprintf(
+-                '[MysqlNamedLock] 会话已消失但连接池关闭回调失败，不报告淘汰成功 session=%d pool_removed=%s error=%s: %s',
+-                $sessionId,
+-                $poolRemoved ? 'yes' : 'no',
+-                $closerError::class,
+-                $closerError->getMessage()
++        if ($gone && $closerStatus === 'ok') {
++            Log::warning(sprintf(
++                '[MysqlNamedLock] 物理会话已确认终止且关闭回调执行成功 sessions=%s pool_removed=%s',
++                implode(',', $ids),
++                $poolRemoved ? 'yes' : 'no'
+             ));
+-            return false;
++            return true;
+         }
+ 
+         Log::critical(sprintf(
+-            '[MysqlNamedLock] 无法确认物理会话终止 session=%d pool_removed=%s；连接已移出池，但会话可能仍持有命名锁',
+-            $sessionId,
+-            $poolRemoved ? 'yes' : 'no'
++            '[MysqlNamedLock] 淘汰未确认成功 sessions=%s gone=%s pool_removed=%s closer=%s error=%s',
++            implode(',', $ids),
++            $gone ? 'yes' : 'no',
++            $poolRemoved ? 'yes' : 'no',
++            $closerStatus,
++            $closerError === null ? 'none' : ($closerError::class . ': ' . $closerError->getMessage())
+         ));
+         return false;
+     }
+ 
+     /**
+-     * 读取当前连接的 CONNECTION_ID；失败返回 0。
++     * 收集连接实际持有的 PDO 会话（写 PDO 与读 PDO，去重）。
++     *
++     * 读 PDO 存在时，其 host 可能指向另一台数据库；验证时按各自的配置连回各自实例，
++     * 避免“验证到的是写库会话而非读库会话”。
+      *
+      * @param Connection $connection 连接
+-     * @return int
++     * @return array<int, array{id:int, config:array<string,mixed>}>
+      */
+-    private static function currentSessionId(Connection $connection): int
++    private static function sessionTargets(Connection $connection): array
+     {
+-        try {
+-            return (int) ($connection->selectOne('SELECT CONNECTION_ID() AS id')->id ?? 0);
+-        } catch (Throwable $e) {
+-            Log::warning('[MysqlNamedLock] 淘汰前读取 CONNECTION_ID 失败：' . $e::class . ': ' . $e->getMessage());
+-            return 0;
++        $targets = [];
++        $seenPdo = [];
++        $config = $connection->getConfig();
++
++        $writePdo = null;
++        $readPdo = null;
++        try { $writePdo = $connection->getPdo(); } catch (Throwable $e) { Log::warning('[MysqlNamedLock] 读取写 PDO 失败：' . $e->getMessage()); }
++        try { $readPdo = $connection->getReadPdo(); } catch (Throwable $e) { Log::warning('[MysqlNamedLock] 读取读 PDO 失败：' . $e->getMessage()); }
++
++        foreach ([['pdo' => $writePdo, 'config' => $config], ['pdo' => $readPdo, 'config' => self::readConfig($config)]] as $item) {
++            $pdo = $item['pdo'];
++            if (!$pdo instanceof PDO) {
++                continue;
++            }
++            $key = spl_object_id($pdo);
++            if (isset($seenPdo[$key])) {
++                continue;
++            }
++            $seenPdo[$key] = true;
++            try {
++                $id = (int) $pdo->query('SELECT CONNECTION_ID()')->fetchColumn();
++                if ($id > 0) {
++                    $targets[] = ['id' => $id, 'config' => $item['config']];
++                }
++            } catch (Throwable $e) {
++                Log::warning('[MysqlNamedLock] 读取 PDO 的 CONNECTION_ID 失败：' . $e::class . ': ' . $e->getMessage());
++            }
+         }
++        return $targets;
+     }
+ 
+     /**
+-     * 断开物理连接；异常只记录，不向外抛。
++     * 读连接配置：存在 read 配置时与其合并。
++     *
++     * @param array<string,mixed> $config 连接配置
++     * @return array<string,mixed>
++     */
++    private static function readConfig(array $config): array
++    {
++        if (isset($config['read']) && is_array($config['read'])) {
++            return array_merge($config, $config['read']);
++        }
++        return $config;
++    }
++
++    /**
++     * 断开 pdo 与 readPdo；异常只记录。
+      *
+      * @param Connection $connection 连接
+      * @param string $context 日志上下文
+@@ -117,13 +163,10 @@
+     }
+ 
+     /**
+-     * 把连接对象从 Pool 中移除；返回池计数是否确实减少。
+-     *
+-     * 注意：这里的返回值只代表“连接对象离开池”，不代表物理会话已断开；
+-     * 成功标准由 waitSessionGone() 决定。
++     * 移出 Pool，并严格确认原关闭回调执行结果。
+      *
+      * @param Connection $connection 连接
+-     * @return array{0: bool, 1: Throwable|null} [是否移出池, 关闭回调异常]
++     * @return array{0:bool,1:string,2:Throwable|null} [是否移出池, 回调状态, 回调异常]
+      */
+     private static function removeFromPool(Connection $connection): array
+     {
+@@ -136,29 +179,75 @@
+ 
+         $pool = self::pool($name);
+         if (!$pool instanceof Pool) {
+-            return [false, null];
++            return [false, 'no_pool', null];
++        }
++
++        // 单线程协程环境下替换共享属性必须互斥；若已在临界区（异常嵌套），不得覆盖别人的包装。
++        if (self::$swappingHandler) {
++            Log::critical('[MysqlNamedLock] 检测到关闭回调替换临界区重入，拒绝淘汰以避免回调覆盖');
++            return [false, 'busy', null];
+         }
++        self::$swappingHandler = true;
+ 
+-        $closerError = null;
+-        $originalHandler = null;
++        $original = null;
+         $prop = null;
++        $reflectionError = null;
+         try {
+             $ref = new ReflectionClass(Pool::class);
+             $prop = $ref->getProperty('connectionDestroyHandler');
+             $prop->setAccessible(true);
+-            $originalHandler = $prop->getValue($pool);
+-            if (is_callable($originalHandler)) {
+-                $prop->setValue($pool, function ($conn) use ($originalHandler, &$closerError) {
+-                    try {
+-                        $originalHandler($conn);
+-                    } catch (Throwable $e) {
+-                        $closerError = $e;
+-                        throw $e;
+-                    }
+-                });
++            $original = $prop->getValue($pool);
++        } catch (Throwable $e) {
++            $reflectionError = $e;
++            Log::critical('[MysqlNamedLock] 无法通过反射读取关闭回调：' . $e::class . ': ' . $e->getMessage());
++        }
++
++        if ($reflectionError !== null) {
++            self::$swappingHandler = false;
++            // 不能确认回调，仍尝试移出池以免连接被复用，但不报告成功。
++            self::closePoolQuietly($pool, $connection, $name);
++            return [false, 'reflection_failed', null];
++        }
++
++        if (!is_callable($original)) {
++            self::$swappingHandler = false;
++            self::closePoolQuietly($pool, $connection, $name);
++            Log::critical('[MysqlNamedLock] 连接池关闭回调不存在或不可调用，无法确认关闭结果 name=' . $name);
++            return [false, 'not_callable', null];
++        }
++
++        $handlerRan = false;
++        $handlerError = null;
++        $wrapper = function ($conn) use ($original, &$handlerRan, &$handlerError) {
++            $handlerRan = true;
++            try {
++                $original($conn);
++            } catch (Throwable $e) {
++                $handlerError = $e;
++                throw $e;
+             }
++        };
++
++        try {
++            $prop->setValue($pool, $wrapper);
++        } catch (Throwable $e) {
++            self::$swappingHandler = false;
++            Log::critical('[MysqlNamedLock] 包装关闭回调失败：' . $e::class . ': ' . $e->getMessage());
++            self::closePoolQuietly($pool, $connection, $name);
++            return [false, 'wrap_failed', null];
++        }
++
++        $wrappedOk = false;
++        try {
++            $wrappedOk = $prop->getValue($pool) === $wrapper;
+         } catch (Throwable $e) {
+-            Log::warning('[MysqlNamedLock] 无法包装连接池关闭回调：' . $e::class . ': ' . $e->getMessage());
++            Log::critical('[MysqlNamedLock] 校验包装后的关闭回调失败：' . $e::class . ': ' . $e->getMessage());
++        }
++        if (!$wrappedOk) {
++            self::restoreHandler($pool, $prop, $original);
++            self::$swappingHandler = false;
++            self::closePoolQuietly($pool, $connection, $name);
++            return [false, 'wrap_verify_failed', null];
+         }
+ 
+         $before = $pool->getConnectionCount();
+@@ -167,8 +256,11 @@
+         } catch (Throwable $e) {
+             Log::error('[MysqlNamedLock] 池级移除异常 name=' . $name . ' error=' . $e::class . ': ' . $e->getMessage());
+         } finally {
+-            if ($prop !== null && is_callable($originalHandler)) {
+-                try { $prop->setValue($pool, $originalHandler); } catch (Throwable $e) { /* ignore */ }
++            $restored = self::restoreHandler($pool, $prop, $original);
++            self::$swappingHandler = false;
++            if (!$restored || self::$simulateRestoreFailure) {
++                Log::critical('[MysqlNamedLock] 关闭回调恢复失败 name=' . $name);
++                return [false, 'restore_failed', $handlerError];
+             }
+         }
+         $after = $pool->getConnectionCount();
+@@ -176,25 +268,75 @@
+         if ($removed) {
+             Log::warning(sprintf('[MysqlNamedLock] 连接对象已移出池 name=%s pool_count %d->%d', $name, $before, $after));
+         }
+-        return [$removed, $closerError];
++
++        if (!$handlerRan) {
++            Log::critical('[MysqlNamedLock] 连接池关闭回调未被实际执行（连接可能不在池中） name=' . $name);
++            return [$removed, 'not_executed', null];
++        }
++        if ($handlerError !== null) {
++            Log::critical('[MysqlNamedLock] 连接池关闭回调执行抛异常 name=' . $name . ' error=' . $handlerError::class . ': ' . $handlerError->getMessage());
++            return [$removed, 'threw', $handlerError];
++        }
++        return [$removed, 'ok', null];
+     }
+ 
+     /**
+-     * 通过独立 PDO 连接轮询 processlist，确认指定会话已消失。
++     * 恢复原关闭回调；返回是否确认恢复成功。
+      *
+-     * @param Connection $connection 原连接（仅用于读取数据库配置）
+-     * @param int $sessionId 待确认的 CONNECTION_ID
+-     * @return bool true=确认消失；false=仍存在或无法验证
++     * @param Pool $pool 连接池
++     * @param ReflectionProperty $prop 属性
++     * @param mixed $original 原回调
++     * @return bool
++     */
++    private static function restoreHandler(Pool $pool, ReflectionProperty $prop, mixed $original): bool
++    {
++        try {
++            $prop->setValue($pool, $original);
++            return $prop->getValue($pool) === $original;
++        } catch (Throwable $e) {
++            Log::critical('[MysqlNamedLock] 恢复关闭回调异常：' . $e::class . ': ' . $e->getMessage());
++            return false;
++        }
++    }
++
++    /**
++     * 在不依赖回调结果的前提下尝试移出池（仅用于无法确认回调的场景）。
++     *
++     * @param Pool $pool 连接池
++     * @param Connection $connection 连接
++     * @param string $name 连接名
++     * @return void
+      */
+-    private static function waitSessionGone(Connection $connection, int $sessionId): bool
++    private static function closePoolQuietly(Pool $pool, Connection $connection, string $name): void
++    {
++        try {
++            $pool->closeConnection($connection);
++        } catch (Throwable $e) {
++            Log::error('[MysqlNamedLock] 无确认移出池异常 name=' . $name . ' error=' . $e::class . ': ' . $e->getMessage());
++        }
++    }
++
++    /**
++     * 确认所有目标会话都已消失。
++     *
++     * @param array<int, array{id:int, config:array<string,mixed>}> $targets 目标会话
++     * @return bool
++     */
++    private static function waitSessionsGone(array $targets): bool
+     {
+         for ($i = 1; $i <= self::VERIFY_ATTEMPTS; $i++) {
+-            $alive = self::sessionAlive($connection, $sessionId);
+-            if ($alive === false) {
++            $allGone = true;
++            $unknown = false;
++            foreach ($targets as $target) {
++                $alive = self::sessionAlive($target['config'], $target['id']);
++                if ($alive === true) { $allGone = false; }
++                if ($alive === null) { $unknown = true; }
++            }
++            if ($allGone && !$unknown) {
+                 return true;
+             }
+-            if ($alive === null) {
+-                return false; // 验证通道不可用，不能猜测
++            if ($unknown) {
++                return false;
+             }
+             usleep(100000);
+         }
+@@ -204,18 +346,15 @@
+     /**
+      * 查询会话是否仍存在。
+      *
+-     * @param Connection $connection 原连接（读取配置）
++     * @param array<string,mixed> $config 目标实例配置
+      * @param int $sessionId 会话 ID
+      * @return bool|null true=存在；false=不存在；null=无法验证
+      */
+-    private static function sessionAlive(Connection $connection, int $sessionId): ?bool
++    private static function sessionAlive(array $config, int $sessionId): ?bool
+     {
+         $pdo = null;
+         try {
+-            $pdo = self::verificationPdo($connection);
+-            if (!$pdo instanceof PDO) {
+-                return null;
+-            }
++            $pdo = self::verificationPdo($config);
+             $st = $pdo->prepare('SELECT COUNT(*) FROM information_schema.processlist WHERE ID = ?');
+             $st->execute([$sessionId]);
+             return (int) $st->fetchColumn() > 0;
+@@ -228,21 +367,20 @@
+     }
+ 
+     /**
+-     * 用连接配置创建独立 PDO，避免复用被淘汰的连接或受 Context 影响。
++     * 用目标实例配置创建独立 PDO，避免复用被淘汰连接或受 Context 影响。
+      *
+-     * @param Connection $connection 连接
+-     * @return PDO|null
++     * @param array<string,mixed> $config 连接配置
++     * @return PDO
+      */
+-    private static function verificationPdo(Connection $connection): ?PDO
++    private static function verificationPdo(array $config): PDO
+     {
+-        $config = $connection->getConfig();
+         $host = (string) ($config['host'] ?? '');
+         $port = (int) ($config['port'] ?? 3306);
+         $database = (string) ($config['database'] ?? '');
+         $username = (string) ($config['username'] ?? '');
+         $password = (string) ($config['password'] ?? '');
+         if ($host === '' || $database === '') {
+-            return null;
++            throw new RuntimeException('连接配置缺少 host/database，无法验证会话');
+         }
+         $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $host, $port, $database);
+         return new PDO($dsn, $username, $password, [
